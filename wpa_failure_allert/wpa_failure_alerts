@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+
+import os
+import re
+import json
+import time
+import sqlite3
+import logging
+import threading
+
+import paho.mqtt.client as mqtt
+
+# Configuration
+LOG_FILE = "/var/log/unifi.log"
+DB_FILE = "/var/lib/wpa_auth_failures/events.db"
+
+MQTT_HOST = "backup.localdomain"
+MQTT_PORT = 1883
+MQTT_USER = "wpa_auth_failures"
+MQTT_PASSWORD = "gRaK0Tj9MDGDNpLN0ayuMxbVgt4qdm"
+
+MQTT_TOPIC = "unifi/authentication/failure"
+
+POLL_INTERVAL = 0.25
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(levelname)s %(message)s"
+)
+
+stop_event = threading.Event()
+
+# --------------------------------------------------
+# Persistent event queue
+# --------------------------------------------------
+
+def initialize_database():
+    os.makedirs(os.path.dirname(DB_FILE), exist_ok=True)
+
+    with sqlite3.connect(DB_FILE) as db:
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS pending_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                payload TEXT NOT NULL,
+                created REAL NOT NULL
+            )
+        """)
+
+
+def enqueue_event(event):
+    payload = json.dumps(event)
+
+    with sqlite3.connect(DB_FILE) as db:
+        db.execute(
+            "INSERT INTO pending_events (payload, created) VALUES (?, ?)",
+            (payload, time.time())
+        )
+
+
+def get_pending_event():
+    with sqlite3.connect(DB_FILE) as db:
+        return db.execute(
+            "SELECT id, payload FROM pending_events ORDER BY id LIMIT 1"
+        ).fetchone()
+
+
+def delete_event(event_id):
+    with sqlite3.connect(DB_FILE) as db:
+        db.execute(
+            "DELETE FROM pending_events WHERE id = ?",
+            (event_id,)
+        )
+
+
+# --------------------------------------------------
+# MQTT client
+# --------------------------------------------------
+
+def on_connect(client, userdata, flags, reason_code, properties):
+    if reason_code.is_failure:
+        logging.error("MQTT connection failed: %s", reason_code)
+    else:
+        logging.info("Connected to MQTT broker")
+
+
+def on_disconnect(client, userdata, disconnect_flags,
+                  reason_code, properties):
+    logging.warning("MQTT disconnected: %s", reason_code)
+
+
+mqtt_client = mqtt.Client(
+    mqtt.CallbackAPIVersion.VERSION2,
+    client_id="unifi-auth-monitor"
+)
+
+mqtt_client.username_pw_set(MQTT_USER, MQTT_PASSWORD)
+
+mqtt_client.on_connect = on_connect
+mqtt_client.on_disconnect = on_disconnect
+
+mqtt_client.reconnect_delay_set(
+    min_delay=1,
+    max_delay=60
+)
+
+
+def mqtt_publisher():
+    """Publish queued events, retrying after failures."""
+
+    while not stop_event.is_set():
+
+        if not mqtt_client.is_connected():
+            stop_event.wait(2)
+            continue
+
+        item = get_pending_event()
+
+        if item is None:
+            stop_event.wait(1)
+            continue
+
+        event_id, payload = item
+
+        try:
+            info = mqtt_client.publish(
+                MQTT_TOPIC,
+                payload,
+                qos=1,
+                retain=False
+            )
+
+            if info.rc != mqtt.MQTT_ERR_SUCCESS:
+                logging.warning("MQTT publish failed: %s", info.rc)
+                stop_event.wait(2)
+                continue
+
+            info.wait_for_publish(timeout=10)
+
+            if info.is_published():
+                delete_event(event_id)
+                logging.info("Published event %s", event_id)
+            else:
+                logging.warning("MQTT publish timed out")
+                stop_event.wait(2)
+
+        except Exception:
+            logging.exception("MQTT publishing error")
+            stop_event.wait(5)
+
+
+# --------------------------------------------------
+# WPA authentication event parser
+# --------------------------------------------------
+
+def extract_event(line):
+
+    #  Get name of device that reported the event to use as default
+    #  access point name, in case the message itself doesn't contain one.
+    ap_log_name = "unknown"
+    ap_match = re.search(r'\d{2}:\d{2}:\d{2} ([^:]*)', line)
+    if len(ap_match.groups()) > 0:
+        ap_log_name = ap_match.group(1)
+
+    try:
+        match = re.search(r'\{.*\}', line)
+
+        if match:
+            data = json.loads(match.group())
+
+            failures = int(data.get("wpa_auth_failures", 0))
+
+            if failures > 0:
+                return {
+                    "mac": data.get("mac", "unknown"),
+                    "ap": data.get("ap_name", ap_log_name),
+                    "failures": failures,
+                    "event": "wpa_auth_failures",
+                    "timestamp": time.strftime(
+                        "%Y-%m-%dT%H:%M:%S"
+                    )
+                }
+
+    except (ValueError, TypeError, json.JSONDecodeError):
+        logging.debug("Could not parse JSON event")
+
+    return None
+
+
+# --------------------------------------------------
+# Log file monitoring and rotation detection
+# --------------------------------------------------
+
+def monitor_log():
+
+    logfile = None
+    current_inode = None
+
+    logging.info("Monitoring %s", LOG_FILE)
+
+    while not stop_event.is_set():
+
+        try:
+            stat = os.stat(LOG_FILE)
+
+            if logfile is None:
+                logfile = open(LOG_FILE, "r")
+                logfile.seek(0, 2)
+                current_inode = stat.st_ino
+                logging.info("Opened log file")
+
+            elif stat.st_ino != current_inode:
+                logging.info("Log rotation detected")
+
+                logfile.close()
+                logfile = open(LOG_FILE, "r")
+                current_inode = stat.st_ino
+
+            elif stat.st_size < logfile.tell():
+                logging.info("Log truncation detected")
+                logfile.seek(0)
+
+            line = logfile.readline()
+
+            if not line:
+                stop_event.wait(POLL_INTERVAL)
+                continue
+
+            event = extract_event(line)
+
+            if event:
+                logging.warning(
+                    "WPA authentication failure: %s",
+                    event
+                )
+
+                enqueue_event(event)
+
+        except FileNotFoundError:
+            if logfile:
+                logfile.close()
+                logfile = None
+
+            stop_event.wait(1)
+
+        except Exception:
+            logging.exception("Log monitoring error")
+            stop_event.wait(1)
+
+    if logfile:
+        logfile.close()
+
+
+# --------------------------------------------------
+# Main
+# --------------------------------------------------
+
+def main():
+
+    initialize_database()
+
+    logging.info("Starting UniFi WPA monitor")
+
+    mqtt_client.connect_async(
+        MQTT_HOST,
+        MQTT_PORT,
+        keepalive=60
+    )
+
+    mqtt_client.loop_start()
+
+    publisher = threading.Thread(
+        target=mqtt_publisher,
+        daemon=True
+    )
+    publisher.start()
+
+    try:
+        monitor_log()
+
+    except KeyboardInterrupt:
+        logging.info("Shutdown requested")
+
+    finally:
+        stop_event.set()
+        publisher.join(timeout=15)
+        mqtt_client.disconnect()
+        mqtt_client.loop_stop()
+
+        logging.info("UniFi monitor stopped")
+
+
+if __name__ == "__main__":
+    main()

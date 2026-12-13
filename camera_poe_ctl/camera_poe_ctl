@@ -167,9 +167,11 @@ if __name__ == "__main__":
 		for udm_camera in udm.cameras:
 			if camera_name == udm_camera.name:
 				if away:
+					logging.debug('Requestion camera power be turned on')
 					if udm_camera.setPOE('ON'):
 						sendMail(emailAddressList, '{} camera powered on'.format(camera_name))
 				else:
+					logging.debug('Requestion camera power be turned off')
 					if udm_camera.setPOE('OFF'):
 						sendMail(emailAddressList, '{} camera powered off'.format(camera_name))
 				break

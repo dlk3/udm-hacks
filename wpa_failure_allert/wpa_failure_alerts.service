@@ -1,0 +1,13 @@
+[Unit]
+Description=UniFi WPA Authentication Failures Monitor
+After=network-online.target rsyslog.service
+Wants=network-online.target
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/wpa_failure_alerts
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
