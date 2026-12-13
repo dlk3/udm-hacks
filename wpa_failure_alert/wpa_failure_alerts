@@ -14,10 +14,10 @@ import paho.mqtt.client as mqtt
 LOG_FILE = "/var/log/unifi.log"
 DB_FILE = "/var/lib/wpa_auth_failures/events.db"
 
-MQTT_HOST = "backup.localdomain"
+MQTT_HOST = "HOST"
 MQTT_PORT = 1883
 MQTT_USER = "wpa_auth_failures"
-MQTT_PASSWORD = "gRaK0Tj9MDGDNpLN0ayuMxbVgt4qdm"
+MQTT_PASSWORD = "PASSWORD"
 
 MQTT_TOPIC = "unifi/authentication/failure"
 
