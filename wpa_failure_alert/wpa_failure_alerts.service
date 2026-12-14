@@ -2,6 +2,7 @@
 Description=UniFi WPA Authentication Failures Monitor
 After=network-online.target rsyslog.service
 Wants=network-online.target
+OnFailure=send-email-on-error@%n.service
 
 [Service]
 Type=exec

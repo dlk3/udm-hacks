@@ -1,4 +1,27 @@
-#!/usr/bin/env python3
+#!/usr/bin/env python
+
+#  Copyright (C) 2026 David King <dave@daveking.com>
+#
+#  This program is free software: you can redistribute it and/or modify
+#  it under the terms of the GNU General Public License as published by
+#  the Free Software Foundation, either version 3 of the License, or
+#  (at your option) any later version.
+#
+#  This program is distributed in the hope that it will be useful,
+#  but WITHOUT ANY WARRANTY; without even the implied warranty of
+#  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+#  GNU General Public License for more details.
+#
+#  You should have received a copy of the GNU General Public License
+#  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+#
+########################################################################
+#
+#  Extract "wpa_auth_failures" messages from rsyslog log file and
+#  publish them as MQTT events so that a Home Assistant automation can
+#  take action on them.
+#
+########################################################################
 
 import os
 import re
@@ -7,21 +30,10 @@ import time
 import sqlite3
 import logging
 import threading
-
 import paho.mqtt.client as mqtt
 
 # Configuration
-LOG_FILE = "/var/log/unifi.log"
-DB_FILE = "/var/lib/wpa_auth_failures/events.db"
-
-MQTT_HOST = "HOST"
-MQTT_PORT = 1883
-MQTT_USER = "wpa_auth_failures"
-MQTT_PASSWORD = "PASSWORD"
-
-MQTT_TOPIC = "unifi/authentication/failure"
-
-POLL_INTERVAL = 0.25
+import wpa_failure_alerts_config as cfg
 
 logging.basicConfig(
     level=logging.INFO,
@@ -35,9 +47,9 @@ stop_event = threading.Event()
 # --------------------------------------------------
 
 def initialize_database():
-    os.makedirs(os.path.dirname(DB_FILE), exist_ok=True)
+    os.makedirs(os.path.dirname(cfg.DB_FILE), exist_ok=True)
 
-    with sqlite3.connect(DB_FILE) as db:
+    with sqlite3.connect(cfg.DB_FILE) as db:
         db.execute("""
             CREATE TABLE IF NOT EXISTS pending_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -50,7 +62,7 @@ def initialize_database():
 def enqueue_event(event):
     payload = json.dumps(event)
 
-    with sqlite3.connect(DB_FILE) as db:
+    with sqlite3.connect(cfg.DB_FILE) as db:
         db.execute(
             "INSERT INTO pending_events (payload, created) VALUES (?, ?)",
             (payload, time.time())
@@ -58,14 +70,14 @@ def enqueue_event(event):
 
 
 def get_pending_event():
-    with sqlite3.connect(DB_FILE) as db:
+    with sqlite3.connect(cfg.DB_FILE) as db:
         return db.execute(
             "SELECT id, payload FROM pending_events ORDER BY id LIMIT 1"
         ).fetchone()
 
 
 def delete_event(event_id):
-    with sqlite3.connect(DB_FILE) as db:
+    with sqlite3.connect(cfg.DB_FILE) as db:
         db.execute(
             "DELETE FROM pending_events WHERE id = ?",
             (event_id,)
@@ -88,28 +100,28 @@ def on_disconnect(client, userdata, disconnect_flags,
     logging.warning("MQTT disconnected: %s", reason_code)
 
 
-mqtt_client = mqtt.Client(
+MQTT_client = mqtt.Client(
     mqtt.CallbackAPIVersion.VERSION2,
     client_id="unifi-auth-monitor"
 )
 
-mqtt_client.username_pw_set(MQTT_USER, MQTT_PASSWORD)
+MQTT_client.username_pw_set(cfg.MQTT_USER, cfg.MQTT_PASSWORD)
 
-mqtt_client.on_connect = on_connect
-mqtt_client.on_disconnect = on_disconnect
+MQTT_client.on_connect = on_connect
+MQTT_client.on_disconnect = on_disconnect
 
-mqtt_client.reconnect_delay_set(
+MQTT_client.reconnect_delay_set(
     min_delay=1,
     max_delay=60
 )
 
 
-def mqtt_publisher():
+def MQTT_publisher():
     """Publish queued events, retrying after failures."""
 
     while not stop_event.is_set():
 
-        if not mqtt_client.is_connected():
+        if not MQTT_client.is_connected():
             stop_event.wait(2)
             continue
 
@@ -122,8 +134,8 @@ def mqtt_publisher():
         event_id, payload = item
 
         try:
-            info = mqtt_client.publish(
-                MQTT_TOPIC,
+            info = MQTT_client.publish(
+                cfg.MQTT_TOPIC,
                 payload,
                 qos=1,
                 retain=False
@@ -195,15 +207,15 @@ def monitor_log():
     logfile = None
     current_inode = None
 
-    logging.info("Monitoring %s", LOG_FILE)
+    logging.info("Monitoring %s", cfg.LOG_FILE)
 
     while not stop_event.is_set():
 
         try:
-            stat = os.stat(LOG_FILE)
+            stat = os.stat(cfg.LOG_FILE)
 
             if logfile is None:
-                logfile = open(LOG_FILE, "r")
+                logfile = open(cfg.LOG_FILE, "r")
                 logfile.seek(0, 2)
                 current_inode = stat.st_ino
                 logging.info("Opened log file")
@@ -212,7 +224,7 @@ def monitor_log():
                 logging.info("Log rotation detected")
 
                 logfile.close()
-                logfile = open(LOG_FILE, "r")
+                logfile = open(cfg.LOG_FILE, "r")
                 current_inode = stat.st_ino
 
             elif stat.st_size < logfile.tell():
@@ -222,7 +234,7 @@ def monitor_log():
             line = logfile.readline()
 
             if not line:
-                stop_event.wait(POLL_INTERVAL)
+                stop_event.wait(cfg.POLL_INTERVAL)
                 continue
 
             event = extract_event(line)
@@ -260,16 +272,16 @@ def main():
 
     logging.info("Starting UniFi WPA monitor")
 
-    mqtt_client.connect_async(
-        MQTT_HOST,
-        MQTT_PORT,
+    MQTT_client.connect_async(
+        cfg.MQTT_HOST,
+        cfg.MQTT_PORT,
         keepalive=60
     )
 
-    mqtt_client.loop_start()
+    MQTT_client.loop_start()
 
     publisher = threading.Thread(
-        target=mqtt_publisher,
+        target=MQTT_publisher,
         daemon=True
     )
     publisher.start()
@@ -283,8 +295,8 @@ def main():
     finally:
         stop_event.set()
         publisher.join(timeout=15)
-        mqtt_client.disconnect()
-        mqtt_client.loop_stop()
+        MQTT_client.disconnect()
+        MQTT_client.loop_stop()
 
         logging.info("UniFi monitor stopped")
 

@@ -1,0 +1,12 @@
+# Configuration
+LOG_FILE = "/var/log/unifi.log"
+DB_FILE = "/var/lib/wpa_auth_failures/events.db"
+
+MQTT_HOST = "HOSTNAME_OR_IP"
+MQTT_PORT = 1883
+MQTT_USER = "wpa_auth_failures"
+MQTT_PASSWORD = "PASSWORD"
+
+MQTT_TOPIC = "unifi/authentication/failure"
+
+POLL_INTERVAL = 0.25
