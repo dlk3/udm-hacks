@@ -12,9 +12,9 @@ Install mosquitto:
 
         $ sudo dnf install mosquitto
 
-Edit /etc/mosquitto/mosquitto.conf and put <code>include_dir /etc/mosquitto/conf.d</code> at the bottom.
+Edit <code>/etc/mosquitto/mosquitto.conf</code> and put <code>include_dir /etc/mosquitto/conf.d</code> at the bottom.
 
-Create /etc/mostquitto/conf.d/local.conf</code>:
+Create <code>/etc/mostquitto/conf.d/local.conf</code>:
 
         # Listen on the standard MQTT port
         listener 1883

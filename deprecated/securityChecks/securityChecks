@@ -1,0 +1,392 @@
+#!/usr/bin/env python3
+
+import logging
+import json
+from smtplib import SMTP
+from optparse import OptionParser
+import base64
+import os
+import datetime
+import textbelt
+
+#  Handle error that occurs if the requests module is not installed
+try:
+        import requests
+
+        #  Turn off warnings about the use of self-signed SSL certificates.  This code may
+        #  need to be modified if you are using a later version of the requests module.
+        from requests.packages.urllib3.exceptions import InsecureRequestWarning
+        requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
+except:
+        logging.error('ERROR: Unable to import the Python "requests" module.  Is it installed?')
+        exit(1)
+        
+class SmartThings:
+
+        #  Initialize requests.session()
+        def __init__(self, url, token):
+                self.url = url
+                self.session = requests.Session()
+                
+                #  Set up authentication header for SmartThings API
+                self.headers = {
+                        'Authorization': 'Bearer ' + token
+                }
+
+        #  Get the locationId for a named SmartThings location
+        def _getLocationId(self, location_name):   
+                logging.debug(f'_getLocationId() getting locationId from SmartThings for "{location_name}" location')
+                locationId = ''
+                r = self.session.get(self.url + 'locations', headers=self.headers)
+                if r.status_code != 200:
+                        logging.error(self.url + 'locations returned:\n' + r.text)
+                        return False
+                for item in r.json()['items']:
+                        if item['name'] == location_name:
+                                return item['locationId']
+                return False
+                
+        #   Get the cureent status (mode) for a location given its name
+        def getLocationMode(self, location_name):
+                logging.debug(f'getLocationMode() getting current location mode for "{location_name}" location')
+                r = self.session.get(self.url + 'locations/' + self._getLocationId(location_name) + '/modes/current', headers=self.headers)
+                if r.status_code != 200:
+                        logging.error(self.url + 'locations/' + locationId + '/modes/current returned:\n' + r.text)
+                        return False
+                try:
+                        return r.json()['name']
+                except:
+                        logging.exception(f'Exception while fetching device status for {deviceId}')
+                        return False
+
+        #  Get a list of devices for the account, optionally filtered by a location name
+        def getDeviceList(self, location_name=''):
+                logging.debug(f'getDeviceList() getting list of devices at "{location_name}" location')
+                if location_name == '':
+                    params = {}
+                else:
+                        params = {
+                                'locationId': self._getLocationId(location_name)
+                        }
+                r = self.session.get(self.url + 'devices', params=params, headers=self.headers)
+                if r.status_code != 200:
+                        logging.error(self.url + 'devices returned:\n' + r.text)
+                        return False
+                try:
+                        return r.json()['items']
+                except:
+                        logging.exception(f'Exception while fetching device status for {deviceId}')
+                        return False
+        
+        #  Generic function to get complete device status details
+        def _getDeviceStatus(self, deviceId):
+                logging.debug(f'_getDeviceStatus() getting full status of device "{deviceId}"')
+                r = self.session.get(self.url + 'devices/' + deviceId + '/status', headers=self.headers)
+                if r.status_code != 200:
+                        logging.error(self.url + 'devices/' + deviceId + '/status returned:\n' + r.text)
+                        return False
+                try:
+                        return r.json()
+                except:
+                        logging.exception(f'Exception while fetching device status for {deviceId}')
+                        return False
+        
+        #  Get open/closed status of a garage door controller   
+        def getDoorStatus(self, deviceId):
+                logging.debug(f'getDoorStatus() getting current status of garage door "{deviceId}')
+                status = self._getDeviceStatus(deviceId)
+                try:
+                        return status['components']['main']['contactSensor']['contact']['value']
+                except:
+                        logging.exception(f'Exception while fetching device status for {deviceId}')
+                        return ''
+
+class UDM:
+        
+        #  Login to UDM, creating a requests session object containing the authentication headers
+        #  needed for subsequent requests.  Also get the list of known network client devices and
+        #  cameras.
+        def __init__(self, hostname, userid, password):
+                self.url = 'https://' + hostname
+
+                logging.debug('Logging into UDM')
+
+                #  Create session for UDM connection
+                self.session = requests.Session()
+
+                #  Login to UDM
+                _request_data = {
+                        'username': userid,
+                        'password': password,
+                        'rememberMe': False
+                }
+                try:
+                        _r = self.session.post(self.url + '/api/auth/login', json=_request_data, verify=False)
+                except Exception as e:
+                        logging.exception('Unexpected exception while logging in to {}'.format(self.url), exc_info=True)
+                        exit(1)
+                if _r.status_code != 200:
+                        logging.error('The login failed: ' + _r.text)
+                        exit(_r.status_code)
+                        
+                #  Set authorization cookies for all subsequent requests
+                self.session.headers.update({'Content-Type': 'application/json; charset=utf-8'})
+                for _cookie in _r.headers['Set-Cookie'].split(';'):
+                        if _cookie.startswith('TOKEN='):
+                                self.session.headers.update({'Cookie': _cookie + ';'})
+                                #  If the token cookie contains a x-csrf-token value, this must be decoded
+                                #  and passed in the request headers otherwise any attempt to change any
+                                #  settings will fail with a "404 Not Found" error.
+                                _decoded_token = base64.b64decode(_cookie.split('=')[1].split('.')[1] + '===')
+                                _decoded_token = json.loads(_decoded_token.decode('utf-8'))
+                                if 'csrfToken' in _decoded_token:
+                                        self.session.headers.update({'x-csrf-token': _decoded_token['csrfToken']})
+
+                logging.debug('Authentication headers:\n{}'.format(json.dumps(dict(self.session.headers), indent=4)))
+
+                #  Add lists of devices and cameras as UDM object attributes
+                self.devices = self._getDevices()
+                
+        #  Return a list of     Device objects, one for each network device that the UDM manages
+        def _getDevices(self):
+                
+                #  Get the list of network devices known to this UDM
+                logging.debug('Getting network device list from UDM Network Console app')
+                _device_list = []
+                _r = self.session.get(self.url + '/proxy/network/api/s/default/stat/sta', verify=False)
+                if _r.status_code == 200:
+                        for device in _r.json()['data']:
+                                _device_list.append(Device(self.session, self.url, device))
+                        logging.debug('Network client devices:\n{}'.format(json.dumps(_r.json()['data'], indent=4)))
+                else:
+                        logging.error('The request for network client information failed with status code = {}'.format(_r.status_code))
+                        if _r.text != '':
+                                logging.error('Response text: {}'.format(_r.text))
+
+                return _device_list
+
+class Camera:
+        
+        def __init__(self, url, session, properties):
+                self.session = session
+                self.url = url
+                self.name = properties['name']
+                self.switch_mac = properties['switch_mac'].replace(":","").upper()
+                self.switch_port = properties['switch_port']
+
+        #  Return the current POE status of the switch port this camera instance is
+        #  plugged into.  Returns True for "ON" and False for "OFF"
+        def getPOE(self):
+                logging.debug('Searching for the switch this camera is connected to, MAC = {}'.format(self.switch_mac))
+                #  Get the switch configuration details
+                _r = self.session.get(self.url + '/proxy/network/api/s/default/stat/device', verify=False)
+                if _r.status_code != 200:
+                        logging.error('The request for switch configuration information failed with status code = {}'.format(_r.status_code))
+                        if _r.text != '':
+                                logging.error('Response text: {}'.format(_r.text))
+                        return
+                #  Find the switch this camera is connected to
+                for _device in _r.json()['data']:
+                        _mac = _device['mac'].replace(":","").upper()
+                        if _mac == self.switch_mac:
+                                #  Find the port on this switch the camera is connected to
+                                logging.debug('Found the switch')
+                                logging.debug('Searching for the port this camera is plugged into, port #: {}'.format(self.switch_port))
+                                for _port in _device['port_table']:
+                                        if _port['port_idx'] == self.switch_port:
+                                                logging.debug('Found the port for {} camera.  Port details:\n{}'.format(self.name, json.dumps(_port, indent=4)))
+                                                try:
+                                                        #  Add the POE status and device_id as attributes
+                                                        self.switch_id = _device['_id']
+                                                        self.poe_status = _port['poe_enable']
+                                                        
+                                                        #  Prepopulate the POST data structure we'll need to
+                                                        #  include if we send a PUT request to change the POE
+                                                        #  mode on this camera's switch port
+                                                        self.port_override = {
+                                                                'autoneg': _port['autoneg'],
+                                                                'forward': _port['forward'],
+                                                                'full_duplex': _port['full_duplex'],
+                                                                'isolation': _port['isolation'],
+                                                                'name': _port['name'],
+                                                                'native_networkconf_id': _port['native_networkconf_id'],
+                                                                'op_mode': _port['op_mode'],
+                                                                'port_idx': _port['port_idx'],
+                                                                'port_poe': _port['port_poe'],
+                                                                'port_security_enabled': False,
+                                                                'port_security_mac_address': _port['port_security_mac_address'],
+                                                                'setting_preference': _port['setting_preference'],
+                                                                'show_traffic_restriction_as_allowlist': False,
+                                                                'speed': _port['speed']
+                                                        }
+                                                        
+                                                        #  Return the current POE status
+                                                        return self.poe_status
+                                                except KeyError as e:
+                                                        logging.exception('Missing port attribute: {}'.format(e), exc_info=True)
+                                                        return
+                                                except Exception as e:
+                                                        logging.exception('Unexpected exception: {}'.format(e), exc_info=True)
+                                                        return
+        
+        #  Set the POE "ON" or "OFF" on the switch port this camera instance is plugged into.
+        #  Will check to see what state the port is currently in and will not send a 
+        #  request if the port is already in the desired state.
+        def setPOE(self, desired_state):
+                
+                #  Flag that indicates whether or not a PUT request needs to be sent
+                _request_pending = False
+                
+                #  Get the current POE state from an object attribute, or by querying
+                #  the switch.  True = "ON", False = "OFF"
+                logging.debug('Getting current state of {} camera'.format(self.name))
+                try:
+                        _current_state = self.poe_status
+                        logging.debug('Current state: {}, from object property'.format(_current_state))
+                except:
+                        _current_state = self.getPOE()          
+                        logging.debug('Current state: {}, from getPOE method'.format(_current_state))
+                        
+                #  If the POE state needs to be changed, prepare the PUT data
+                if _current_state and desired_state == 'OFF':
+                        logging.debug('{} camera is currently on, turning it off'.format(self.name))
+                        self.port_override['poe_mode'] = 'off'
+                        _request_pending = True
+                elif not _current_state and desired_state == 'ON':
+                        logging.debug('{} camera is currently off, turning it on'.format(self.name))
+                        self.port_override['poe_mode'] = 'auto'
+                        _request_pending = True
+                else:
+                        logging.debug('{} camera is already in the desired state, doing nothing'.format(self.name))
+
+                #  Send a PUT request to change the POE state
+                if _request_pending:
+                        _data = {
+                                'port_overrides': [self.port_override]
+                        }
+                        logging.debug('Sending POE request for {} camera:\n{}'.format(self.name, json.dumps(_data, indent=4)))
+                        _r = self.session.put(self.url + '/proxy/network/api/s/default/rest/device/' + self.switch_id, json=_data, verify=False)
+                        if _r.status_code != 200:
+                                logging.error('POE {} request failed with status code = {}'.format(desired_state, _r.status_code))
+                                logging.error('Response text: {}'.format(_r.text))
+                                return False
+                        else:
+                                logging.info('{} camera powered {}'.format(self.name, desired_state.lower()))
+                                return True
+                
+                return False
+                
+#  Define object class for network devices
+class Device:
+        
+        def __init__(self, session, url, properties):
+                self.session = session
+                self.url = url
+                self._properties = properties
+                self.mac = properties['mac'].replace(":","").upper()
+                try:
+                        self.hostname = properties['hostname']
+                except:
+                        logging.debug('Device with MAC = {} does not have a "hostname" attribute.'.format(self.mac))
+                        self.hostname = None
+                try:
+                        self.sw_mac = properties['sw_mac'].replace(":","").upper()
+                except:
+                        logging.debug('Device with MAC = {} does not have a "sw_mac" attribute.'.format(self.mac))
+                        self.sw_mac = None
+                try:
+                        self.sw_port = properties['sw_port']
+                except:
+                        logging.debug('Device with MAC = {} does not have a "sw_port" attribute.'.format(self.mac))
+                        self.sw_port = None
+                                        
+#  Send e-mails to a email-to-SMS gateway server for a list of addresses
+def sendTexts(addresses, message):
+        logging.debug(f'Sending an alert message to {addresses}')
+        for address in addresses:
+                if not textbelt.sendtext(address, message):
+                        logging.error(f'Unable to send text to {address}')
+
+def main():
+        
+        #  Configure logging
+        log_datefmt = '%d-%b-%y %H:%M:%S'
+        logging.basicConfig(format='%(asctime)s: %(levelname)s: %(module)s:%(lineno)s: %(message)s', datefmt=log_datefmt, level=logging.INFO)   
+
+        #  Places we look for a configuration file
+        config_file_paths = [
+                '/etc/securityChecks.conf',
+                '/etc/sysconfig/securityChecks.conf',
+                '/etc/default/securityChecks.conf',
+                'securityChecks.conf'
+        ]
+        config_filename = 'none'
+        for fn in config_file_paths:
+                logging.debug(f'Looking for config file "{fn}"')
+                if os.path.exists(fn):
+                        logging.debug(f'Found config file "{fn}"')
+                        config_filename = fn
+                        
+        #  Process the command line
+        cmdline = OptionParser(usage="%prog [options]")
+        cmdline.add_option('-d', '--debug', action='store_true', dest='debug', default=False, help='Output additional dubugging messages')
+        cmdline.add_option('-c', '--config', dest='config_filename', help=f"Full path to configuration file.  Defaults: {', or '.join(config_file_paths)}")
+        opts, args = cmdline.parse_args()
+        if opts.debug:
+                logger = logging.getLogger()
+                logger.setLevel(logging.DEBUG)
+        if opts.config_filename:
+                config_filename = opts.config_filename
+        try:
+                logging.debug(f'Trying to read config file {config_filename}')
+                with open(config_filename,'r') as f: 
+                        config = json.loads('\n'.join(row for row in f if not row.lstrip().startswith("//")))
+        except:
+                logging.exception(f'Failed to read the config file "{config_filename}":\n')
+                exit(1)
+                
+        #  Check with my UDM to see if one of the presence_sensors is connected to the network
+        my_udm = UDM(config['udm_hostname'], config['udm_userid'], config['udm_password'])
+        logging.debug('Checking to see if someone is home')
+        status = 'away'
+        for device in my_udm.devices:
+                logging.debug(f"Checking to see if {device.mac} or {device.hostname} is in presence_sensors list: {config['presence_sensors']}")
+                for item in config['presence_sensors']:
+                        if device.mac == item['mac'] or device.hostname == item['hostname']:
+                                logging.debug('It is, so someone is home')
+                                status = 'home'
+                                break
+                if status == 'away':
+                        logging.debug('It is not')
+
+        #  If we're not home, check that the garage doors are closed
+        if status == 'away':
+                logging.debug(f'No one is home, checking garage doors ...')
+                #  Get the list of devices that I've configured on SmartThings
+                smartthings = SmartThings(config['smartthings_url'], config['smartthings_token'])
+                devices = smartthings.getDeviceList(config['smartthings_location_name'])
+                #  Iterate through the device list and check the status of the garage door devices
+                for device in devices:
+                        if device['label'] in config['door_labels']:
+                                door_status = smartthings.getDoorStatus(device['deviceId']) 
+                                if door_status != 'closed':
+                                        #  Send an alert
+                                        logging.debug(f"{device['label']} is {door_status}, sending text messages")
+                                        sendTexts(config['text_addresses'], f"{device['label']} is {door_status} and you are {status}")
+                                else:
+                                        logging.debug(f"{device['label']} is {door_status}, all is well")
+
+        #  If we're not home, turn the cameras on, otherwise, turn them off
+        for cam in config['cameras']:
+                udm_camera = Camera(my_udm.url, my_udm.session, cam)
+                if status == 'away':
+                        logging.debug(f"Requesting power for {udm_camera.name} be turned on")
+                        if udm_camera.setPOE('ON'):
+                                sendTexts(config['text_addresses'], f"{udm_camera.name} camera powered on")
+                else:
+                        logging.debug(f"Requesting power for {udm_camera.name} be turned off")
+                        if udm_camera.setPOE('OFF'):
+                                sendTexts(config['text_addresses'], f"{udm_camera.name} camera powered off")
+
+if __name__ == '__main__':
+        main()

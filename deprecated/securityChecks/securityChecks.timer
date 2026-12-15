@@ -1,0 +1,11 @@
+[Unit]
+Description=Perform household security checks
+
+[Timer]
+OnCalendar=*-*-* *:00,10,20,30,40,50:00
+Persistent=true
+AccuracySec=10 minutes
+
+[Install]
+WantedBy=timers.target
+

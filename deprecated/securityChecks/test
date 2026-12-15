@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+
+import logging
+import json
+from optparse import OptionParser
+import datetime
+import os
+import udm
+
+#  Configure logging
+log_datefmt = '%d-%b-%y %H:%M:%S'
+logging.basicConfig(format='%(asctime)s: %(levelname)s: %(module)s:%(lineno)s: %(message)s', datefmt=log_datefmt, level=logging.INFO)    
+
+#  Handle error that occurs if the requests module is not installed
+try:
+    import requests
+
+    #  Turn off warnings about the use of self-signed SSL certificates.  This code may
+    #  need to be modified if you are using a later version of the requests module.
+    from requests.packages.urllib3.exceptions import InsecureRequestWarning
+    requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
+except:
+    logging.error('ERROR: Unable to import the Python "requests" module.  Is it installed?')
+    exit(1)
+
+def main():
+    
+    #  Places we look for a configuration file
+    config_file_paths = [
+        '/etc/securityChecks.conf',
+        '/etc/sysconfig/securityChecks.conf',
+        '/etc/default/securityChecks.conf',
+        'securityChecks.conf'
+    ]
+    config_filename = 'none'
+    for fn in config_file_paths:
+        logging.debug(f'Looking for config file "{fn}"')
+        if os.path.exists(fn):
+            logging.debug(f'Found config file "{fn}"')
+            config_filename = fn
+            
+    #  Process the command line
+    cmdline = OptionParser(usage="%prog [options]")
+    cmdline.add_option('-d', '--debug', action='store_true', dest='debug', default=False, help='Output additional dubugging messages')
+    cmdline.add_option('-c', '--config', dest='config_filename', help=f"Full path to configuration file.  Defaults: {', or '.join(config_file_paths)}")
+    opts, args = cmdline.parse_args()
+    if opts.debug:
+        logger = logging.getLogger()
+        logger.setLevel(logging.DEBUG)
+    if opts.config_filename:
+        config_filename = opts.config_filename
+    try:
+        logging.debug(f'Trying to read config file {config_filename}')
+        with open(config_filename,'r') as f: 
+            config = json.loads('\n'.join(row for row in f if not row.lstrip().startswith("//")))
+    except:
+        logging.exception(f'Failed to read the config file "{config_filename}":\n')
+        exit(1)
+        
+    #  Connect to UDM
+    my_udm = udm.UDM(config)
+    
+    #  Test, find adopted Unifi device that camera is plugged into.
+    #  This API won't let us find the actual port it's plugged into ... yet.
+    for camera in my_udm.cameras:
+        for client in my_udm.clients:
+            if client.details['name'] == camera.details['name']:
+                for device in my_udm.devices:
+                    if device.details['id'] == client.details['uplinkDeviceId']:
+                        logging.debug(f"found camera \"{camera.details['name']}\" on \"{device.details['name']}\"")
+                        logging.debug(json.dumps(camera.details, indent=4))
+                        logging.debug(json.dumps(client.details, indent=4))
+                        _r = my_udm.session.get(f"{my_udm.url}/network/integration/v1/sites/{my_udm.siteid}/devices/{device.details['id']}", verify=False)
+                        logging.debug(json.dumps(_r.json(), indent=4))
+                        if device.getPOE(1):
+                            logging.debug('poe is up')
+                        else:
+                            logging.debug('poe is down')
+    
+    
+    '''
+    logging.debug('Checking to see if someone is home')
+    status = 'away'
+    for device in my_udm.devices:
+        logging.debug(f"Checking to see if {device.mac} is in presence_sensors list: {config['presence_sensors']}")
+        if device.mac in config['presence_sensors']:
+            logging.debug('It is, so someone is home')
+            status = 'home'
+            break
+        else:
+            logging.debug('It is not')
+            
+    #  If we're not home, check that the garage doors are closed
+    if status == 'away':
+        logging.debug(f'No one is home, checking garage doors ...')
+        #  Get the list of devices that I've configured on SmartThings
+        smartthings = SmartThings(config['smartthings_url'], config['smartthings_token'])
+        devices = smartthings.getDeviceList(config['smartthings_location_name'])
+        #  Iterate through the device list and check the status of the garage door devices
+        for device in devices:
+            if device['label'] in config['door_labels']:
+                door_status = smartthings.getDoorStatus(device['deviceId']) 
+                if door_status != 'closed':
+                    #  Send an alert
+                    logging.debug(f"{device['label']} is {door_status}, sending text messages")
+                    sendTexts(config['text_addresses'], f"{device['label']} is {status}")
+                else:
+                    logging.debug(f"{device['label']} is {door_status}, all is well")
+
+    #  If we're not home, turn the cameras on, otherwise, turn them off
+    for cam in config['cameras']:
+        udm_camera = Camera(my_udm.url, my_udm.session, cam)
+        if status == 'away':
+            logging.debug(f"Requesting power for {udm_camera.name} be turned on")
+            if udm_camera.setPOE('ON'):
+                sendTexts(config['text_addresses'], f"{udm_camera.name} camera powered on")
+        else:
+            logging.debug(f"Requesting power for {udm_camera.name} be turned off")
+            if udm_camera.setPOE('OFF'):
+                sendTexts(config['text_addresses'], f"{udm_camera.name} camera powered off")
+    '''
+    
+if __name__ == '__main__':
+    main()

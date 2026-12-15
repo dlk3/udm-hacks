@@ -1,0 +1,7 @@
+[Unit]
+Description=Performing household security checks
+OnFailure=send-email-on-error@%n.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/securityChecks

@@ -1,0 +1,52 @@
+//  JSON format configuration file for securityChecks script.
+{
+	//  MAC addresses for the network devices that act as indicators of a person's presence
+	"presence_sensors": [
+	    //  My phone's MAC address
+		"000000000000",
+		//  My wife's phone's MAC address
+		"111111111111"		
+	],
+	
+	//  SmartThings labels for the garage doors I want to check
+	"door_labels": [
+		"My Garage Door", 
+		"My Wife's Garage Door"
+	],
+	
+	//  List of cameras I want to turn on and off, with the MAC addresses of the switch 
+	//  each is plugged into and the port on that switch.  (I'll toggle the POE setting
+	// on these switches/ports to power on/off the cameras.)
+	"cameras": [
+		{
+			"name": "Bedroom",
+			"switch_mac": "00:00:00:00:00:00",
+			"switch_port": 1
+		},
+		{
+			"name": "Bathroom",
+			"switch_mac": "11:11:11:11:11:11",
+			"switch_port": 5
+		}
+	],
+	
+	// Send SMS alerts to these mobile numbers
+	"text_addresses": [
+		"0000000000",
+		"1111111111"
+	],
+	
+	//  The SmartThings API URL
+	"smartthings_url": "https://api.smartthings.com/v1/",
+	//  My SmartThings API token (see https://account.smartthings.com/tokens)
+	"smartthings_token": "my_token",
+	//  The name of the SmartThings location
+	"smartthings_location_name": "my_location",
+	
+	//  Hostname of my Unifi Dream Machine (UDM) firewall/router 
+	"udm_hostname": "udm.localdomain",
+	// Logon userid for my UDM
+	"udm_userid": "userid",
+	//  Logon password for my UDM
+	"udm_password": "password"
+}
